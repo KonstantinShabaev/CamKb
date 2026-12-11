@@ -102,10 +102,31 @@ def refine_onset(env, approx_idx, search=15):
     return lo + k
 
 
+def check_beeps(env, onset, beep):
+    """How many of the individual beeps stand out from the gaps around them (ratio > 3)."""
+    dur = int(beep["dur_ms"])
+    offs = [int(round(o)) for o in beep["offsets_ms"]]
+    inside = np.zeros(offs[-1] + dur + 1, bool)
+    for o in offs:
+        inside[o:o + dur] = True
+    seg = env[onset: onset + len(inside)]
+    if len(seg) < len(inside):
+        return 0, []
+    gap = np.median(seg[~inside]) + 1e-9
+    ratios = [float(np.median(seg[o + 5:o + dur - 5]) / gap) for o in offs]
+    return sum(r > 3 for r in ratios), ratios
+
+
 # ----------------------------------------------------------------- key onsets
-def onset_envelope(x):
-    """1 ms grid: rise of log high-band energy (key clicks are sharp broadband transients)."""
-    sos = signal.butter(4, 1500, btype="highpass", fs=SR, output="sos")
+FINE_BANDS = [(300, 3000), (1500, 8000), (3000, 12000)]
+
+
+def onset_envelope(x, lo=1500, hi=None):
+    """1 ms grid: rise of log band energy (key clicks are sharp transients)."""
+    if hi:
+        sos = signal.butter(4, [lo, hi], btype="bandpass", fs=SR, output="sos")
+    else:
+        sos = signal.butter(4, lo, btype="highpass", fs=SR, output="sos")
     y = signal.sosfilt(sos, x).astype(np.float32)
     hop = SR // ENV_RATE
     e = np.sqrt((y[: len(y) // hop * hop].reshape(-1, hop) ** 2).mean(axis=1))
@@ -116,22 +137,85 @@ def onset_envelope(x):
     return rise
 
 
-def fine_offset(onset_env, key_t_video, audio_start, max_shift_ms=80, tol_ms=4):
+def onset_peaks(env, distance_ms=25):
+    """Binary train of the strongest onsets (top ~ 3 per second) — robust to a few very loud events."""
+    nz = env[env > 0]
+    thr = np.percentile(nz, 97) if len(nz) else 0
+    pk, _ = signal.find_peaks(env, height=thr, distance=distance_ms)
+    out = np.zeros_like(env)
+    out[pk] = 1.0
+    return out
+
+
+def offset_curve(env, key_t_video, audio_start, max_shift_ms=120, tol_ms=4):
     idx = np.round((key_t_video - audio_start) * 1000).astype(int)
     shifts = np.arange(-max_shift_ms, max_shift_ms + 1)
-    maxf = signal.convolve(onset_env, np.ones(2 * tol_ms + 1), mode="same")
+    maxf = signal.convolve(env, np.ones(2 * tol_ms + 1), mode="same")
     scores = []
     for s in shifts:
         j = idx + s
         j = j[(j >= 0) & (j < len(maxf))]
         scores.append(maxf[j].mean() if len(j) else 0.0)
-    scores = np.array(scores)
-    best = int(np.argmax(scores))
-    far = np.abs(shifts - shifts[best]) > 12  # compare the peak against shifts well away from it
+    return shifts, np.array(scores)
+
+
+def peak_contrast(shifts, scores, limit_ms=100):
+    ok = np.abs(shifts) <= limit_ms  # the peak must not sit on the edge of the search window
+    best = int(np.argmax(np.where(ok, scores, -np.inf)))
+    far = np.abs(shifts - shifts[best]) > 12
     ref = scores[far]
     mad = np.median(np.abs(ref - np.median(ref))) * 1.4826 + 1e-9
-    contrast = (scores[best] - np.median(ref)) / mad
-    return shifts[best] / 1000.0, float(contrast), scores
+    return int(shifts[best]), float((scores[best] - np.median(ref)) / mad)
+
+
+def fine_offset(x, key_t_video, audio_start):
+    """Try several bands x (envelope, peak-train); accept a strong peak or several agreeing ones."""
+    variants = []
+    for lo, hi in FINE_BANDS:
+        env = onset_envelope(x, lo, hi)
+        for kind, e in (("env", env), ("peaks", onset_peaks(env))):
+            sh, sc = offset_curve(e, key_t_video, audio_start)
+            off, con = peak_contrast(sh, sc)
+            variants.append({"band": f"{lo}-{hi}", "kind": kind, "offset_ms": off,
+                             "contrast": con, "shifts": sh, "scores": sc})
+    best = max(variants, key=lambda v: v["contrast"])
+    agree = [v for v in variants if v["contrast"] >= 3 and abs(v["offset_ms"] - best["offset_ms"]) <= 3]
+    reliable = best["contrast"] >= 5 or len(agree) >= 3
+    return best, agree, reliable, variants
+
+
+def save_debug_plot(path, env_beep, sync_onsets, beep, variants, chosen_ms):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("  (matplotlib не установлен — sync_debug.png не создан: pip install matplotlib)")
+        return
+    n = len(sync_onsets)
+    fig, axes = plt.subplots(1, n + 1, figsize=(5 * (n + 1), 3.6))
+    dur, offs = beep["dur_ms"], beep["offsets_ms"]
+    for ax, (label, on) in zip(axes, sync_onsets):
+        lo = max(0, on - 500)
+        seg = env_beep[lo: on + int(offs[-1]) + 600]
+        t = (np.arange(len(seg)) + lo - on)
+        ax.plot(t, seg, lw=.7)
+        for o in offs:
+            ax.axvspan(o, o + dur, color="tab:orange", alpha=.25)
+        ax.set_title(f"sync '{label}': 3 kHz envelope\n(orange = where beeps should be)")
+        ax.set_xlabel("ms from found pattern start")
+    ax = axes[-1]
+    for v in variants:
+        sc = v["scores"]
+        sc = (sc - np.median(sc)) / (np.std(sc) + 1e-9)
+        ax.plot(v["shifts"], sc, lw=.8, label=f"{v['band']} {v['kind']} ({v['contrast']:.1f})")
+    ax.axvline(chosen_ms, color="k", ls="--", lw=.8)
+    ax.set_title("fine offset: key sounds vs keydown times")
+    ax.set_xlabel("shift, ms")
+    ax.legend(fontsize=6)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
 
 
 # ----------------------------------------------------------------- main
@@ -153,19 +237,30 @@ def main():
     print(f"video: {len(pts)} frames, {pts[-1] - pts[0]:.1f} s, "
           f"~{(len(pts) - 1) / (pts[-1] - pts[0]):.2f} fps, {vstream.get('width')}x{vstream.get('height')}")
 
+    fps_now = (len(pts) - 1) / (pts[-1] - pts[0])
+    if fps_now < 50:
+        print("  !! видео ~30 fps — удар пальца длится 1–2 кадра. Поставь 1080p 60 fps (Настройки → Камера → Запись видео)")
+    if (vstream.get("width") or 0) > 1920:
+        print("  !  4K не нужно: файлы огромные, обработка медленная. Хватит 1080p")
+
     # --- coarse sync
     env = band_envelope(x, beep["freq_hz"])
     tpl = beep_template(beep)
     n_sync = len(sess["sync"])
     peaks, (nmed, nstd) = find_patterns(env, tpl, n_expected=n_sync)
-    sync_pairs = []  # (perf_ms of first beep, video time of first beep)
+    sync_pairs = []  # (perf_ms of first beep, video time of first beep, z)
+    sync_onsets = []
+    beeps_ok = True
     for (i, sc), rec in zip(peaks, sess["sync"]):
         z = (sc - nmed) / (nstd + 1e-9)
         onset = refine_onset(env, i)
+        n_ok, ratios = check_beeps(env, onset, beep)
+        beeps_ok &= n_ok >= 4
         tv = audio_start + onset / ENV_RATE
-        print(f"  sync '{rec['label']}': video t={tv:.3f}s  match z-score={z:.1f}"
-              + ("   <-- СЛАБО, проверь громкость/запись" if z < 8 else ""))
+        print(f"  sync '{rec['label']}': video t={tv:.3f}s  beeps found {n_ok}/{len(ratios)} "
+              f"(ratios {' '.join(f'{r:.0f}' for r in ratios)})  z={z:.1f}")
         sync_pairs.append((rec["beeps_perf_ms"][0], tv, z))
+        sync_onsets.append((rec["label"], onset))
 
     if len(sync_pairs) >= 2:
         (p0, v0, _), (p1, v1, _) = sync_pairs[0], sync_pairs[-1]
@@ -176,8 +271,13 @@ def main():
         a, b = 1.0, v0 - p0 / 1000.0
     drift_ppm = (a - 1.0) * 1e6
     print(f"  clock map: t_video = {a:.8f} * t_perf + {b:.4f}   (drift {drift_ppm:+.1f} ppm)")
-    if abs(drift_ppm) > 500:
-        print("  !! дрейф >500 ppm — скорее всего пик синхронизации найден неверно")
+    drift_ok = abs(drift_ppm) < 300 if len(sync_pairs) >= 2 else True
+    if drift_ok and beeps_ok:
+        print("  СИНХРОНИЗАЦИЯ OK" + (" (начало и конец согласованы по дрейфу часов)" if len(sync_pairs) >= 2 else ""))
+    else:
+        print("  !! СИНХРОНИЗАЦИЯ ПОД ВОПРОСОМ: "
+              + ("дрейф >300 ppm — пик найден неверно; " if not drift_ok else "")
+              + ("не все сигналы различимы — громкость/расстояние до динамиков" if not beeps_ok else ""))
 
     def to_video(t_perf_ms):
         return a * np.asarray(t_perf_ms, dtype=np.float64) / 1000.0 + b
@@ -185,14 +285,16 @@ def main():
     # --- fine sync on keystroke sounds
     downs = [e for e in sess["events"] if e["type"] == "down" and not e.get("repeat")]
     t_down_v = to_video([e["t"] for e in downs])
-    fine, contrast = 0.0, None
+    fine, contrast, variants = 0.0, None, []
     if not args.no_fine and len(downs) > 30:
-        oenv = onset_envelope(x)
-        fine, contrast, _ = fine_offset(oenv, t_down_v, audio_start)
-        print(f"  fine offset from key sounds: {fine * 1000:+.0f} ms  (peak contrast {contrast:.1f}"
-              + (", ненадёжно — оставь 0" if contrast < 6 else "") + ")")
-        if contrast < 6:
-            fine = 0.0
+        best, agree, reliable, variants = fine_offset(x, t_down_v, audio_start)
+        contrast = best["contrast"]
+        print(f"  fine offset from key sounds: {best['offset_ms']:+d} ms  (best {best['band']} Hz {best['kind']}, "
+              f"contrast {contrast:.1f}, agreeing variants {len(agree)}/{len(variants)})"
+              + ("" if reliable else "  -> ненадёжно, не применяю"))
+        if reliable:
+            fine = best["offset_ms"] / 1000.0
+    save_debug_plot(os.path.join(args.out, "sync_debug.png"), env, sync_onsets, beep, variants, fine * 1000)
     b += fine
 
     # --- write events
@@ -228,7 +330,8 @@ def main():
     meta = {
         "session_id": sess["session_id"], "video": os.path.abspath(args.video),
         "clock_a": a, "clock_b": b, "drift_ppm": drift_ppm, "fine_offset_ms": fine * 1000,
-        "fine_contrast": contrast, "sync_z": [s[2] for s in sync_pairs],
+        "fine_contrast": contrast, "sync_z": [s[2] for s in sync_pairs], "sync_ok": bool(drift_ok and beeps_ok),
+        "fine_variants": [{k: v[k] for k in ("band", "kind", "offset_ms", "contrast")} for v in variants],
         "n_frames": len(pts), "fps_est": fps_est, "audio_start_s": audio_start,
         "n_keydown": len(downs), "n_events_outside_video": n_out,
         "session_meta": {k: sess.get(k) for k in ("user", "surface", "camera", "notes", "created_at")},
