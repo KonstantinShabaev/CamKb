@@ -73,48 +73,54 @@ def beep_template(beep):
     return tpl - tpl.mean()
 
 
-def find_patterns(env, tpl, n_expected=2, min_sep_s=5.0):
-    e = env / (np.percentile(env, 99.5) + 1e-9)
-    e = np.clip(e, 0, 1.5)
-    score = signal.correlate(e, tpl, mode="valid")
-    # local normalisation so a loud keyboard burst does not win over a clean beep pattern
-    win = len(tpl)
-    energy = np.sqrt(signal.convolve(e ** 2, np.ones(win), mode="valid") + 1e-9)
-    score = score / energy
-    peaks = []
-    s = score.copy()
-    sep = int(min_sep_s * ENV_RATE)
-    for _ in range(n_expected):
-        i = int(np.argmax(s))
-        peaks.append((i, float(score[i])))
-        s[max(0, i - sep): i + sep] = -np.inf
-    peaks.sort()
-    noise = float(np.median(score)), float(np.std(score))
-    return peaks, noise
-
-
-def refine_onset(env, approx_idx, search=15):
-    """Sub-pattern refinement: first sample where envelope crosses 50% of the beep peak."""
-    lo = max(0, approx_idx - search)
-    seg = env[lo: approx_idx + search + 80]
-    thr = 0.5 * seg.max()
-    k = int(np.argmax(seg > thr))
-    return lo + k
-
-
-def check_beeps(env, onset, beep):
-    """How many of the individual beeps stand out from the gaps around them (ratio > 3)."""
-    dur = int(beep["dur_ms"])
-    offs = [int(round(o)) for o in beep["offsets_ms"]]
-    inside = np.zeros(offs[-1] + dur + 1, bool)
+def fit_pattern(env, approx_idx, beep, floor, search_ms=60, tol_ms=6):
+    """Find the onset of each of the 5 beeps near where the pattern predicts it, then fit one start time.
+    A real pattern has all onsets at the programmed offsets (+-few ms); typing noise does not."""
+    offs = np.array([float(o) for o in beep["offsets_ms"]])
+    onsets, peaks = [], []
     for o in offs:
-        inside[o:o + dur] = True
-    seg = env[onset: onset + len(inside)]
-    if len(seg) < len(inside):
-        return 0, []
-    gap = np.median(seg[~inside]) + 1e-9
-    ratios = [float(np.median(seg[o + 5:o + dur - 5]) / gap) for o in offs]
-    return sum(r > 3 for r in ratios), ratios
+        c = int(approx_idx + o)
+        lo, hi = max(0, c - search_ms), min(len(env), c + search_ms + int(beep["dur_ms"]))
+        seg = env[lo:hi]
+        if len(seg) == 0:
+            onsets.append(np.nan); peaks.append(0.0); continue
+        pk = float(seg.max())
+        k = int(np.argmax(seg > 0.3 * pk))  # leading edge (phone audio: sharp onset, then compressed body + reverb tail)
+        onsets.append(lo + k); peaks.append(pk / floor)
+    onsets, peaks = np.array(onsets), np.array(peaks)
+    resid = onsets - offs
+    start = float(np.nanmedian(resid))
+    dev = np.abs(resid - start)
+    ok = (dev <= tol_ms) & (peaks > 6)
+    return {"onset": int(round(np.mean(resid[ok]))) if ok.any() else int(round(start)),
+            "n_ok": int(ok.sum()), "dev_ms": dev.tolist(), "snr": peaks.tolist()}
+
+
+def find_patterns(env, tpl, beep, n_expected=2, min_sep_s=5.0, n_cand=15):
+    """Matched filter -> top candidates -> keep the ones whose 5 beep onsets fit the programmed timing."""
+    score = signal.correlate(env, tpl, mode="valid")
+    floor = float(np.median(env)) + 1e-9
+    s = score.copy()
+    sep = len(tpl)
+    cands = []
+    for _ in range(n_cand):
+        i = int(np.argmax(s))
+        if not np.isfinite(s[i]):
+            break
+        best = max((fit_pattern(env, i + d, beep, floor) for d in (-100, -50, 0)),
+                   key=lambda f: (f["n_ok"], -np.mean(f["dev_ms"])))
+        best["score"] = float(score[i])
+        cands.append(best)
+        s[max(0, i - sep): i + sep] = -np.inf
+    cands.sort(key=lambda c: (c["n_ok"], c["score"]), reverse=True)
+    picked = []
+    for c in cands:
+        if all(abs(c["onset"] - p["onset"]) > min_sep_s * ENV_RATE for p in picked):
+            picked.append(c)
+        if len(picked) == n_expected:
+            break
+    picked.sort(key=lambda c: c["onset"])
+    return picked
 
 
 # ----------------------------------------------------------------- key onsets
@@ -247,20 +253,19 @@ def main():
     env = band_envelope(x, beep["freq_hz"])
     tpl = beep_template(beep)
     n_sync = len(sess["sync"])
-    peaks, (nmed, nstd) = find_patterns(env, tpl, n_expected=n_sync)
-    sync_pairs = []  # (perf_ms of first beep, video time of first beep, z)
+    found = find_patterns(env, tpl, beep, n_expected=n_sync)
+    if len(found) < n_sync:
+        sys.exit(f"Нашёл только {len(found)} из {n_sync} наборов сигналов синхронизации.")
+    sync_pairs = []  # (perf_ms of first beep, video time of first beep, n beeps matched)
     sync_onsets = []
     beeps_ok = True
-    for (i, sc), rec in zip(peaks, sess["sync"]):
-        z = (sc - nmed) / (nstd + 1e-9)
-        onset = refine_onset(env, i)
-        n_ok, ratios = check_beeps(env, onset, beep)
-        beeps_ok &= n_ok >= 4
-        tv = audio_start + onset / ENV_RATE
-        print(f"  sync '{rec['label']}': video t={tv:.3f}s  beeps found {n_ok}/{len(ratios)} "
-              f"(ratios {' '.join(f'{r:.0f}' for r in ratios)})  z={z:.1f}")
-        sync_pairs.append((rec["beeps_perf_ms"][0], tv, z))
-        sync_onsets.append((rec["label"], onset))
+    for c, rec in zip(found, sess["sync"]):
+        beeps_ok &= c["n_ok"] >= 4
+        tv = audio_start + c["onset"] / ENV_RATE
+        print(f"  sync '{rec['label']}': video t={tv:.3f}s  beeps matched {c['n_ok']}/{len(c['dev_ms'])} "
+              f"(timing error ms: {' '.join(f'{d:.0f}' for d in c['dev_ms'])})")
+        sync_pairs.append((rec["beeps_perf_ms"][0], tv, c["n_ok"]))
+        sync_onsets.append((rec["label"], c["onset"]))
 
     if len(sync_pairs) >= 2:
         (p0, v0, _), (p1, v1, _) = sync_pairs[0], sync_pairs[-1]
@@ -330,7 +335,7 @@ def main():
     meta = {
         "session_id": sess["session_id"], "video": os.path.abspath(args.video),
         "clock_a": a, "clock_b": b, "drift_ppm": drift_ppm, "fine_offset_ms": fine * 1000,
-        "fine_contrast": contrast, "sync_z": [s[2] for s in sync_pairs], "sync_ok": bool(drift_ok and beeps_ok),
+        "fine_contrast": contrast, "sync_beeps_found": [s[2] for s in sync_pairs], "sync_ok": bool(drift_ok and beeps_ok),
         "fine_variants": [{k: v[k] for k in ("band", "kind", "offset_ms", "contrast")} for v in variants],
         "n_frames": len(pts), "fps_est": fps_est, "audio_start_s": audio_start,
         "n_keydown": len(downs), "n_events_outside_video": n_out,
