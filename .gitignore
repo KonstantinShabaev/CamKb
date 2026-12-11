@@ -1,0 +1,20 @@
+# raw recordings and processed data never go to git (too big, personal)
+raw/
+data/
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.wav
+*.npy
+*.parquet
+# session keylogs (personal); keep them next to the videos in raw/
+A_*.json
+B_*.json
+C_*.json
+*.zip
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.ipynb_checkpoints/
